@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="en-us">
+
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+  <title>play.unity.com game</title>
+</head>
+
+<body>
+  <div id="unity-container" class="unity-desktop">
+    <canvas id="unity-canvas" width=960 height=600 tabindex="-1"></canvas>
+  </div>
+  <style>
+    body,
+    html {
+      margin: 0;
+      overflow: hidden;
+    }
+
+    canvas {
+      width: 100vw !important;
+      height: 100vh !important;
+    }
+  </style>
+
+  <script>
+    // Ensure that any query parameters used to load the page aren't available to the game runtime
+    // This is mainly to address the visibility of the access_token for private games
+    window.history.replaceState(null, null, window.location.pathname);
+  </script>
+
+  <script>
+    const container = document.querySelector("#unity-container");
+    const canvas = document.querySelector("#unity-canvas");
+  </script>
+
+  <script>
+    // Hacky solution for managing audio volume of the game player dynamically
+    window.audioStream = [];
+    window.AudioContextOrigin = window.AudioContext || window.webkitAudioContext;
+    window.AudioContext = function () {
+      const ac = new window.AudioContextOrigin();
+      const dest = ac.createMediaStreamDestination();
+      const baseMerge = ac.createGain();
+
+      window.globalGain = ac.createGain();
+      window.globalGain.gain.value = 1;
+      window.globalGain.connect(ac.destination);
+      
+      // Intercept connect() so that all nodes go through globalGain at the end
+      const originalConnect = AudioNode.prototype.connect;
+      AudioNode.prototype.connect = function (destination, ...args) {
+        if (destination === ac.destination) {
+          // Instead of connecting directly to destination, go through globalGain
+          return originalConnect.call(this, window.globalGain, ...args);
+        }
+        return originalConnect.call(this, destination, ...args);
+      };
+      return ac;
+    };
+  </script>
+
+  <script>
+    // Override alert behavior
+    window.alert = function (message) {
+      console.error(message);
+    }
+  </script>
+
+  <script>
+    function sendParentMessage(event, data) {
+      <!--window.top.postMessage({ event: event, message: data }, 'https://play.unity.com');-->
+      window.top.postMessage({ event: event, message: data }, '*');
+    }
+  </script>
+
+  <script>
+    async function loadScript(url) {
+      return new Promise((resolve, reject) => {
+        const dynamicScriptElement = document.createElement("script");
+        dynamicScriptElement.src = url;
+        document.body.appendChild(dynamicScriptElement);
+
+        dynamicScriptElement.onload = () => {
+          resolve();
+        };
+
+        dynamicScriptElement.onerror = (error) => {
+          reject(error);
+        }
+      });
+    }
+  </script>
+
+  <script>
+    function startRecordingCanvas() {
+      window.recordedBlobs = [];
+      const availableRecordingOptions = ['video/webm;codecs=h264', 'video/webm;codecs=vp8,opus', 'video/webm'];
+      let recordingOptionIndex = 0;
+
+      while (availableRecordingOptions[recordingOptionIndex] && !MediaRecorder.isTypeSupported(availableRecordingOptions[recordingOptionIndex])) {
+        recordingOptionIndex++;
+      }
+
+      let recordingOption = availableRecordingOptions[recordingOptionIndex];
+
+      if (!recordingOption) {
+        console.error('This browser does not support recording via any support encoder');
+      }
+
+      window.mediaRecorder = new MediaRecorder(canvas.captureStream(), { mimeType: recordingOption });
+
+      mediaRecorder.onstop = () => {
+        onRecordingCompleted(window.recordedBlobs);
+      };
+
+      mediaRecorder.ondataavailable = (event) => {
+        if (event.data && event.data.size > 0) {
+          recordedBlobs.push(event.data);
+        }
+      };
+
+      mediaRecorder.start(10);
+    }
+
+    function onRecordingCompleted(blobs) {
+      sendParentMessage('recording.ready', { recordingBlobs: blobs });
+    }
+
+    function stopRecordingCanvas() {
+      mediaRecorder.stop();
+    }
+  </script>
+
+  <script>
+    // Patch canvas requestPointerLock
+    canvas._requestPointerLock = canvas.requestPointerLock;
+    canvas.requestPointerLock = async () => {
+      try {
+        return await canvas._requestPointerLock({
+          unadjustedMovement: true,
+        });
+      } catch (e) { /* swallow pointer lock errors */ }
+    };
+
+    if (navigator && /iPhone|iPad|iPod|Android/i.test(navigator.userAgent)) {
+      const meta = document.createElement('meta');
+      meta.name = 'viewport';
+      meta.content = 'width=device-width, height=device-height, initial-scale=1.0, user-scalable=no, shrink-to-fit=yes';
+      document.getElementsByTagName('head')[0].appendChild(meta);
+      container.className = "unity-mobile";
+      canvas.className = "unity-mobile";
+    } else {
+      canvas.style.width = "960px";
+      canvas.style.height = "600px";
+    }
+
+    let gameInstance;
+
+    window.addEventListener(
+      'message',
+      ({ data, origin }) => {
+        if (origin !== 'https://play.unity.com') {
+          return;
+        }
+
+        if (!gameInstance) {
+          return;
+        }
+
+        const { event, message } = data;
+
+        switch (event) {
+          case 'mute.disable':
+            if (window.globalGain && window.globalGain.gain) {
+              window.globalGain.gain.value = 1;
+            }
+            break;
+          case 'mute.enable':
+            if (window.globalGain && window.globalGain.gain) {
+              window.globalGain.gain.value = 0;
+            }
+            break;
+          case 'fullscreen.enable':
+            gameInstance.SetFullscreen(true);
+            break;
+          case 'fullscreen.disable':
+            gameInstance.SetFullscreen(false);
+            break;
+          case 'recording.start':
+            startRecordingCanvas();
+            break;
+          case 'recording.stop':
+            stopRecordingCanvas();
+            break;
+        }
+      }
+    );
+
+    const bundleFormat = "3"
+
+    const legacyGameProperties = {
+      productVersion: "1.0",
+      graphicsAPI: ["WebGL 1.0"],
+      webglContextAttributes: { preserveDrawingBuffer: false },
+      splashScreenStyle: "Dark",
+      backgroundColor: "#231F20",
+      developmentBuild: false,
+      multithreading: false,
+      unityVersion: "2019.3.15f1",
+      Module: { splashScreenStyle: "Dark", preRun: [] }
+    };
+
+    let config;
+    let loaderUrl;
+    let configBlobUrl;
+    let encodedConfig;
+    let configBlob;
+
+    switch (bundleFormat) {
+      case "1":
+        loaderUrl = ""
+
+        config = {
+          dataUrl: "https://storage.googleapis.com/unity-play-prd-resource-bucket/games/76dc2bde-8976-48ee-a4c4-38f6979feb22/39c5f30e-9965-4bff-bd29-fb2b2d6f7e1e/game.data.gz?GoogleAccessId=unity-play-prd-api-sa%40unity-play-web-site-prd.iam.gserviceaccount.com&Expires=1759475735&Signature=N%2BrjrxjuYCxadrGkparA2fyu%2FcsQ3adiOmfybOxH2EgS0G8lKnxUaBYBDkiIr219z061DLMUEGZ5d7FXtY8HEZNJhfCq7Be5hbJDISuCgrA%2ByODzu4Tuxzr5h98JSXF7uKqkK6ME822g1EJRaK9qaTnPZTHtbiBPYJiXHRjaPy5LG4UjEAUWEgpyryU1OwXzG16%2B0%2BVrWYzFj1OXnGPpzk1q%2FcvSoeHgYnPTTPpPTidMt6oBuV5xJ8vJpkxYu18jN1zHnYLmnTTgHUdxzqNZOFfQb0wscVb6lUE21CyehtYTjl5iWOjIBQOJJx%2Fa3FQMF5%2Byh0ofNq1NN%2FfxYWp76g%3D%3D",
+          wasmFrameworkUrl: "https://storage.googleapis.com/unity-play-prd-resource-bucket/games/76dc2bde-8976-48ee-a4c4-38f6979feb22/39c5f30e-9965-4bff-bd29-fb2b2d6f7e1e/framework.js.gz?GoogleAccessId=unity-play-prd-api-sa%40unity-play-web-site-prd.iam.gserviceaccount.com&Expires=1759475735&Signature=D8k1VTMToLFWypwv6sdgQwG2E0ZbrnTp8SCgcd1fRBdE%2FOtbN5YfgwW4rWNX1OABS10Me38sRYyNw3cX0AIeksBDXgXFH92647cwrGpPUaleF%2BjqNpUPRCqjdjpeUBpGrRN6s%2FXYahucDYryGGpbp8KbtxkmaSpwAPKqJb6WbCos60f8VSZ2PmtwLQCwU9TZBNgwRLp18UUiCQQNF0GzHADCSpGuWbY8iusYDYaSLkjqQ7QsKONPHVWnF%2BpxaLcfrhJqL14PA8hLLwqq45AWiK%2BY24NeYAVWSt%2FzeMPj8QkjOsQoYVPzKFPqo36g8no60fdLXSUoi%2BZMf1uaQhUSNA%3D%3D",
+          asmCodeUrl: "",
+          asmMemoryUrl: "",
+          asmFrameworkUrl: "",
+          streamingAssetsUrl: "https://play.unity.com/api/v1/games/game/76dc2bde-8976-48ee-a4c4-38f6979feb22/build/39c5f30e-9965-4bff-bd29-fb2b2d6f7e1e/streaming",
+          companyName: "play.unity.com",
+          productName: "Unity Play Project",
+          ...legacyGameProperties
+        };
+
+        encodedConfig = JSON.stringify(config);
+        configBlob = new Blob([encodedConfig], { type: "application/json" });
+        configBlobUrl = URL.createObjectURL(configBlob);
+        break;
+      case "2":
+        loaderUrl = ""
+
+        config = {
+          dataUrl: "https://storage.googleapis.com/unity-play-prd-resource-bucket/games/76dc2bde-8976-48ee-a4c4-38f6979feb22/39c5f30e-9965-4bff-bd29-fb2b2d6f7e1e/game.data.gz?GoogleAccessId=unity-play-prd-api-sa%40unity-play-web-site-prd.iam.gserviceaccount.com&Expires=1759475735&Signature=N%2BrjrxjuYCxadrGkparA2fyu%2FcsQ3adiOmfybOxH2EgS0G8lKnxUaBYBDkiIr219z061DLMUEGZ5d7FXtY8HEZNJhfCq7Be5hbJDISuCgrA%2ByODzu4Tuxzr5h98JSXF7uKqkK6ME822g1EJRaK9qaTnPZTHtbiBPYJiXHRjaPy5LG4UjEAUWEgpyryU1OwXzG16%2B0%2BVrWYzFj1OXnGPpzk1q%2FcvSoeHgYnPTTPpPTidMt6oBuV5xJ8vJpkxYu18jN1zHnYLmnTTgHUdxzqNZOFfQb0wscVb6lUE21CyehtYTjl5iWOjIBQOJJx%2Fa3FQMF5%2Byh0ofNq1NN%2FfxYWp76g%3D%3D",
+          wasmFrameworkUrl: "https://storage.googleapis.com/unity-play-prd-resource-bucket/games/76dc2bde-8976-48ee-a4c4-38f6979feb22/39c5f30e-9965-4bff-bd29-fb2b2d6f7e1e/framework.js.gz?GoogleAccessId=unity-play-prd-api-sa%40unity-play-web-site-prd.iam.gserviceaccount.com&Expires=1759475735&Signature=D8k1VTMToLFWypwv6sdgQwG2E0ZbrnTp8SCgcd1fRBdE%2FOtbN5YfgwW4rWNX1OABS10Me38sRYyNw3cX0AIeksBDXgXFH92647cwrGpPUaleF%2BjqNpUPRCqjdjpeUBpGrRN6s%2FXYahucDYryGGpbp8KbtxkmaSpwAPKqJb6WbCos60f8VSZ2PmtwLQCwU9TZBNgwRLp18UUiCQQNF0GzHADCSpGuWbY8iusYDYaSLkjqQ7QsKONPHVWnF%2BpxaLcfrhJqL14PA8hLLwqq45AWiK%2BY24NeYAVWSt%2FzeMPj8QkjOsQoYVPzKFPqo36g8no60fdLXSUoi%2BZMf1uaQhUSNA%3D%3D",
+          wasmCodeUrl: "https://storage.googleapis.com/unity-play-prd-resource-bucket/games/76dc2bde-8976-48ee-a4c4-38f6979feb22/39c5f30e-9965-4bff-bd29-fb2b2d6f7e1e/game.wasm.gz?GoogleAccessId=unity-play-prd-api-sa%40unity-play-web-site-prd.iam.gserviceaccount.com&Expires=1759475735&Signature=P55c2VzP%2Fhyflj1E%2BhCBygtVrm2WsHGveM95Y500mQqWfgN0C%2F0KovX7UNdIfSyaOtejNP7IetCmbRIfEfIPvINcVS11qFU93d6KWJA5mx5BBm2D6hlAFUqrJcyAhYZHCw1EbflHuMjiWx2IMN%2FvT0EmLz8Rz4HoePBRA8Bm230uu5Fb9206nTdIbqrhvTHqNoWBurcxjat3884Ij4QK%2Fm7sT5dATVqNNuMeEgxImyFM%2BCRISfPH383vLGLnuudMxkYxRoOHWDrpf3vdKZb9a01WPmMNo5kKR0mPAkzI3vPerUyK4pVn5wUTPtDisy%2BiG6%2BqFyu9NXDVSSBxUzG4aA%3D%3D",
+          streamingAssetsUrl: "https://play.unity.com/api/v1/games/game/76dc2bde-8976-48ee-a4c4-38f6979feb22/build/39c5f30e-9965-4bff-bd29-fb2b2d6f7e1e/streaming",
+          companyName: "play.unity.com",
+          productName: "Unity Play Project",
+          ...legacyGameProperties
+        };
+
+        encodedConfig = JSON.stringify(config);
+        configBlob = new Blob([encodedConfig], { type: "application/json" });
+        configBlobUrl = URL.createObjectURL(configBlob);
+        break;
+      case "3":
+      default:
+        loaderUrl = "https://storage.googleapis.com/unity-play-prd-resource-bucket/games/76dc2bde-8976-48ee-a4c4-38f6979feb22/39c5f30e-9965-4bff-bd29-fb2b2d6f7e1e/loader.js?GoogleAccessId=unity-play-prd-api-sa%40unity-play-web-site-prd.iam.gserviceaccount.com&Expires=1759475735&Signature=A1C24mBDTB%2BYnvhyicbR81FTdIczYWaGt94IZNC2fg4lnBq9Z2YmySREKvor2AmdWHEKZalFo8I0fVyjY9LSM9NEJM4Qvfhd9vuApixCYonh80%2BrBmezi8Xo0tuxmQ4rxVCMsQbrwipybABrjHE28QvwWkWRyF3KsSW2Bqdp8Wph2X%2FSoCFjRRdYvapJtYu9%2F4HkjtemX2VRuiRUKam1bdsJlQQVohZkil8KeVvCKAODf9MD9gTbmKUDHlBAhioBecK8SCjFmePTcY9kqChoTz7yx3ZoSaHqWYCAi0JfR%2FJlkn9tgDUh%2Beq%2FRiv%2FFSpODINgAudwyINq%2BYhhdNnyXg%3D%3D";
+
+        config = {
+          dataUrl: "https://storage.googleapis.com/unity-play-prd-resource-bucket/games/76dc2bde-8976-48ee-a4c4-38f6979feb22/39c5f30e-9965-4bff-bd29-fb2b2d6f7e1e/game.data.gz?GoogleAccessId=unity-play-prd-api-sa%40unity-play-web-site-prd.iam.gserviceaccount.com&Expires=1759475735&Signature=N%2BrjrxjuYCxadrGkparA2fyu%2FcsQ3adiOmfybOxH2EgS0G8lKnxUaBYBDkiIr219z061DLMUEGZ5d7FXtY8HEZNJhfCq7Be5hbJDISuCgrA%2ByODzu4Tuxzr5h98JSXF7uKqkK6ME822g1EJRaK9qaTnPZTHtbiBPYJiXHRjaPy5LG4UjEAUWEgpyryU1OwXzG16%2B0%2BVrWYzFj1OXnGPpzk1q%2FcvSoeHgYnPTTPpPTidMt6oBuV5xJ8vJpkxYu18jN1zHnYLmnTTgHUdxzqNZOFfQb0wscVb6lUE21CyehtYTjl5iWOjIBQOJJx%2Fa3FQMF5%2Byh0ofNq1NN%2FfxYWp76g%3D%3D",
+          frameworkUrl: "https://storage.googleapis.com/unity-play-prd-resource-bucket/games/76dc2bde-8976-48ee-a4c4-38f6979feb22/39c5f30e-9965-4bff-bd29-fb2b2d6f7e1e/framework.js.gz?GoogleAccessId=unity-play-prd-api-sa%40unity-play-web-site-prd.iam.gserviceaccount.com&Expires=1759475735&Signature=D8k1VTMToLFWypwv6sdgQwG2E0ZbrnTp8SCgcd1fRBdE%2FOtbN5YfgwW4rWNX1OABS10Me38sRYyNw3cX0AIeksBDXgXFH92647cwrGpPUaleF%2BjqNpUPRCqjdjpeUBpGrRN6s%2FXYahucDYryGGpbp8KbtxkmaSpwAPKqJb6WbCos60f8VSZ2PmtwLQCwU9TZBNgwRLp18UUiCQQNF0GzHADCSpGuWbY8iusYDYaSLkjqQ7QsKONPHVWnF%2BpxaLcfrhJqL14PA8hLLwqq45AWiK%2BY24NeYAVWSt%2FzeMPj8QkjOsQoYVPzKFPqo36g8no60fdLXSUoi%2BZMf1uaQhUSNA%3D%3D",
+          codeUrl: "https://storage.googleapis.com/unity-play-prd-resource-bucket/games/76dc2bde-8976-48ee-a4c4-38f6979feb22/39c5f30e-9965-4bff-bd29-fb2b2d6f7e1e/game.wasm.gz?GoogleAccessId=unity-play-prd-api-sa%40unity-play-web-site-prd.iam.gserviceaccount.com&Expires=1759475735&Signature=P55c2VzP%2Fhyflj1E%2BhCBygtVrm2WsHGveM95Y500mQqWfgN0C%2F0KovX7UNdIfSyaOtejNP7IetCmbRIfEfIPvINcVS11qFU93d6KWJA5mx5BBm2D6hlAFUqrJcyAhYZHCw1EbflHuMjiWx2IMN%2FvT0EmLz8Rz4HoePBRA8Bm230uu5Fb9206nTdIbqrhvTHqNoWBurcxjat3884Ij4QK%2Fm7sT5dATVqNNuMeEgxImyFM%2BCRISfPH383vLGLnuudMxkYxRoOHWDrpf3vdKZb9a01WPmMNo5kKR0mPAkzI3vPerUyK4pVn5wUTPtDisy%2BiG6%2BqFyu9NXDVSSBxUzG4aA%3D%3D",
+          streamingAssetsUrl: "https://play.unity.com/api/v1/games/game/76dc2bde-8976-48ee-a4c4-38f6979feb22/build/39c5f30e-9965-4bff-bd29-fb2b2d6f7e1e/streaming",
+          companyName: "play.unity.com",
+          productName: "Unity Play Project",
+          productVersion: "1.0",
+        };
+        break;
+    }
+
+    async function loadFeatures() {
+      const availableFeatures = "".split(',').map(x => x.trim());
+
+      if (availableFeatures.includes('webgpu')) {
+        const webGPUCacheLoaderUrl = "";
+        const webGPUCacheDataUrl = "";
+
+        console.log(`Loading WebGPU cache data...`);
+        await loadScript(webGPUCacheDataUrl);
+
+        console.log(`Loading WebGPU cache loader...`);
+        await loadScript(webGPUCacheLoaderUrl);
+      }
+    }
+
+    function instantiateUsingUnityLoader() {
+      const res = UnityLoader.instantiate("unity-container", configBlobUrl, {
+        onProgress: (instance, progress) => {
+          gameInstance = instance;
+          sendParentMessage('progress', { progress: progress });
+
+          // This loader doesn't have an event for completion as far as I can tell, but it does finish the progress load on 0.9
+          if (progress === 0.9) {
+            sendParentMessage('ready', {});
+          }
+        },
+        Module: {
+          resolveBuildUrl: (e) => {
+            return e;
+          },
+          locateFile: (e) => {
+            if (e === 'build.wasm') {
+              return config['wasmCodeUrl'];
+            }
+
+            return e;
+          }
+        }
+      });
+    };
+
+    function instantiateUsingCreateUnityInstance() {
+      createUnityInstance(canvas, config, (progress) => {
+        sendParentMessage('progress', { progress: progress });
+      }).then(instance => {
+        gameInstance = instance;
+        sendParentMessage('ready', {});
+      }).catch(error => {
+        sendParentMessage('error', { error: error });
+      });
+    }
+
+    function patchUnityLoader(loaderSource) {
+      // Older versions of the loader will only identify and respect compression if the file ends in .unityweb
+      // Because this format has changed, we need to patch the old loaders to always respect compression
+
+      if (loaderSource.indexOf('e.wasmCodeUrl.endsWith(".unityweb")') !== -1) {
+        return loaderSource.replace('e.wasmCodeUrl.endsWith(".unityweb")', '(e.wasmCodeUrl.endsWith(".unityweb") || true)');
+      }
+      return loaderSource;
+    }
+
+    async function getPatchedUnityLoaderUrl() {
+      const loaderSourceResponse = await fetch(loaderUrl);
+      const loaderSource = await loaderSourceResponse.text();
+      const patchedLoaderSource = patchUnityLoader(loaderSource);
+      const patchedLoaderBlob = new Blob([patchedLoaderSource], { type: "application/javascript" });
+      const patchedLoaderUrl = URL.createObjectURL(patchedLoaderBlob);
+
+      return patchedLoaderUrl;
+    }
+
+    async function instantiateUnityLoader() {
+      const patchedUnityLoaderUrl = await getPatchedUnityLoaderUrl();
+
+      await loadScript(patchedUnityLoaderUrl);
+
+      switch (bundleFormat) {
+        case "1":
+        case "2":
+          instantiateUsingUnityLoader();
+          break;
+        case "3":
+        default:
+          instantiateUsingCreateUnityInstance();
+          break;
+      }
+    }
+
+    addEventListener("DOMContentLoaded", () => {
+      loadFeatures().then(() => {
+        console.log(`Initializing Unity loader...`);
+        instantiateUnityLoader();
+      }).catch(e => {
+        console.error(`Failed to load features - ${e}`);
+      });
+    });
+  </script>
+</body>
+
+</html>
